@@ -305,6 +305,49 @@ jobs:
             throw 'Validation or packaging failed; details are suppressed.'
           }
 
+      # Build logs stay private: on failure they are encrypted to the maintainer's
+      # public key (keys/ci-log-encryption.pub.pem) before upload. Only the holder
+      # of the matching private key can read them; plaintext is never uploaded.
+      - name: Encrypt build logs on failure
+        if: failure()
+        shell: pwsh
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          $logRoot = Join-Path $env:RUNNER_TEMP "t3-dry-run-logs-$env:PLATFORM"
+          if (-not (Test-Path -LiteralPath $logRoot)) { Write-Host 'No build logs to encrypt.'; exit 0 }
+          $out = Join-Path $env:RUNNER_TEMP 'encrypted-logs'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $archive = Join-Path $env:RUNNER_TEMP 'build-logs.zip'
+          $keyFile = Join-Path $env:RUNNER_TEMP 'log-key.txt'
+          try {
+            Compress-Archive -Path (Join-Path $logRoot '*') -DestinationPath $archive -Force
+            $key = (openssl rand -hex 32)
+            if ($LASTEXITCODE -ne 0 -or -not $key) { throw 'key generation failed' }
+            Set-Content -LiteralPath $keyFile -Value $key -NoNewline -Encoding ascii
+            openssl enc -aes-256-cbc -pbkdf2 -salt -in $archive -out (Join-Path $out 'build-logs.zip.enc') -pass "file:$keyFile"
+            if ($LASTEXITCODE -ne 0) { throw 'log encryption failed' }
+            openssl pkeyutl -encrypt -pubin -inkey keys/ci-log-encryption.pub.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in $keyFile -out (Join-Path $out 'log-key.enc')
+            if ($LASTEXITCODE -ne 0) { throw 'key encryption failed' }
+            Write-Host 'Build logs encrypted.'
+          }
+          catch {
+            Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host 'Could not encrypt build logs; nothing will be uploaded.'
+          }
+          finally {
+            Remove-Item -LiteralPath $archive, $keyFile -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload encrypted build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-build-logs-${{ matrix.platform }}-pr${{ matrix.number }}
+          path: ${{ runner.temp }}/encrypted-logs
+          retention-days: 1
+          if-no-files-found: ignore
+
       - name: Report validation result
         if: always()
         shell: pwsh
